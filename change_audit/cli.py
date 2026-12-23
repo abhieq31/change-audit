@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from change_audit.check import apply_threshold, calibrate_threshold, check_transitions
+from change_audit.conditional import merge_conditional_rules, mine_conditional_rules
 from change_audit.context import ContextBetaModel
 from change_audit.deltas import compute_deltas
 from change_audit.load import load_secom, select_active_sensors, summarize_secom
@@ -110,13 +111,31 @@ def _cmd_mine(args: argparse.Namespace) -> int:
         f"wide (>0.9)={mres.pct_wide_rules:.1f}%, "
         f"runtime={mres.runtime_seconds:.2f}s"
     )
+    shown_rules = mres.rules
+    if args.conditional:
+        cres = mine_conditional_rules(
+            dres.deltas,
+            sensors,
+            mres.rules,
+            theta=args.theta,
+            chi=args.chi,
+            include_pass_fail=args.include_pass_fail,
+        )
+        console.print(
+            f"Conditional CRs: kept {len(cres.kept_rules)} "
+            f"(tightened={cres.tightened_count}, new_pairs={cres.new_pair_count}, "
+            f"median tightness reduction={cres.median_tightness_reduction:.3f}, "
+            f"runtime={cres.runtime_seconds:.2f}s)"
+        )
+        shown_rules = cres.kept_rules or mres.rules
+
     table = Table(title="Sample Mined Rules (SECOM train)", show_header=True, header_style="bold")
     table.add_column("ID")
     table.add_column("Rule")
     table.add_column("Conf", justify="right")
     table.add_column("Supp", justify="right")
     table.add_column("Tight", justify="right")
-    for r in sorted(mres.rules, key=lambda x: x.tightness)[:15]:
+    for r in sorted(shown_rules, key=lambda x: x.tightness)[:15]:
         table.add_row(
             r.rule_id,
             r.format_rule(),
@@ -169,6 +188,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     mining = mine_change_rules(train_deltas, sensors, theta=args.theta, chi=args.chi)
     rules = mining.rules
+    if args.conditional:
+        cres = mine_conditional_rules(
+            train_deltas,
+            sensors,
+            rules,
+            theta=args.theta,
+            chi=args.chi,
+            include_pass_fail=args.include_pass_fail,
+        )
+        rules = merge_conditional_rules(rules, cres.kept_rules)
 
     train_ctx = None
     test_ctx = None
@@ -233,6 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--max-cols", type=int, default=25)
     p_mine.add_argument("--theta", type=float, default=0.4)
     p_mine.add_argument("--chi", type=float, default=0.7)
+    p_mine.add_argument("--conditional", action="store_true")
+    p_mine.add_argument("--include-pass-fail", action="store_true")
     p_mine.add_argument("--verbose", action="store_true")
     p_mine.set_defaults(func=_cmd_mine)
 
@@ -254,6 +285,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--max-cols", type=int, default=25)
     p_check.add_argument("--theta", type=float, default=0.4)
     p_check.add_argument("--chi", type=float, default=0.7)
+    p_check.add_argument("--conditional", action="store_true")
+    p_check.add_argument("--include-pass-fail", action="store_true")
     p_check.add_argument("--use-beta", action="store_true")
     p_check.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_check.add_argument("--max-rows", type=int, default=15)

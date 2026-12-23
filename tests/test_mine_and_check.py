@@ -103,3 +103,59 @@ def test_context_beta_downweights_context_explained_change() -> None:
     )
     assert res_plain[0].score == res_plain[1].score == 1.0
     assert res_beta[0].score < res_beta[1].score
+
+
+def test_conditional_cr_tightens_and_catches_violation() -> None:
+    from change_audit.conditional import merge_conditional_rules, mine_conditional_rules
+
+    n_short = 60
+    n_long = 40
+    # Short-gap transitions keep delta_s1 tightly in [0.9, 1.1] when delta_s0 ~ 1.0.
+    # Long-gap transitions spread delta_s1 widely across [-5, 5], forcing wide base rules.
+    rng = np.random.default_rng(11)
+    d0 = np.concatenate([np.full(n_short, 1.0), np.full(n_long, 1.0)])
+    d1 = np.concatenate(
+        [
+            rng.uniform(0.9, 1.1, size=n_short),
+            rng.uniform(-5.0, 5.0, size=n_long),
+        ]
+    )
+    gaps = np.concatenate([np.full(n_short, 1.0), np.full(n_long, 12.0)])
+    train_deltas = pd.DataFrame(
+        {
+            "prev_record_id": np.arange(1, n_short + n_long + 1),
+            "curr_record_id": np.arange(2, n_short + n_long + 2),
+            "prev_ts": pd.date_range("2026-01-01", periods=n_short + n_long, freq="1h"),
+            "curr_ts": pd.date_range("2026-01-01 01:00:00", periods=n_short + n_long, freq="1h"),
+            "gap_hours": gaps,
+            "delta_s0": d0,
+            "delta_s1": d1,
+        }
+    )
+    # Give s0 tiny variance so CR-Miner builds an interval for delta_s0.
+    train_deltas["delta_s0"] = 1.0 + rng.uniform(-0.02, 0.02, size=n_short + n_long)
+
+    base = mine_change_rules(train_deltas, ["s0", "s1"], theta=0.3, chi=0.7)
+    cond = mine_conditional_rules(
+        train_deltas, ["s0", "s1"], base.rules, theta=0.3, chi=0.7, tightness_margin=0.05
+    )
+    short_rules = [r for r in cond.kept_rules if r.condition == "gap_hours <= 6" and r.rhs_attr == "s1"]  # noqa: E501
+    assert len(short_rules) >= 1
+    assert cond.tightened_count >= 1 or cond.new_pair_count >= 1
+
+    # A short-gap transition with delta_s1 = 3.0 violates the tight short-gap conditional rule.
+    test_deltas = pd.DataFrame(
+        {
+            "prev_record_id": [200],
+            "curr_record_id": [201],
+            "prev_ts": [pd.Timestamp("2026-02-01 00:00:00")],
+            "curr_ts": [pd.Timestamp("2026-02-01 01:00:00")],
+            "gap_hours": [1.0],
+            "delta_s0": [1.0],
+            "delta_s1": [3.0],
+        }
+    )
+    merged = merge_conditional_rules(base.rules, cond.kept_rules)
+    res_cond = check_transitions(test_deltas, merged, threshold=0.5)
+    assert res_cond[0].n_violated >= 1
+    assert any(v.check_fired == "conditional_cr" and v.rhs_attr == "s1" for v in res_cond[0].violations)  # noqa: E501
