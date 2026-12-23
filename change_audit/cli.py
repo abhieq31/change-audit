@@ -121,6 +121,35 @@ def _cmd_mine(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_repo_root() -> None:
+    import sys
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+
+def _cmd_simulate_audit(args: argparse.Namespace) -> int:
+    _ensure_repo_root()
+    from audit.simulate import simulate_audit_trail
+
+    gt = simulate_audit_trail(
+        data_dir=args.data_dir,
+        db_path=args.db,
+        ground_truth_path=args.ground_truth,
+        seed=args.seed,
+        include_suspicious=not args.benign_only,
+    )
+    n_susp = int((gt["is_suspicious"] == 1).sum())
+    n_ben = int((gt["is_suspicious"] == 0).sum())
+    Console().print(
+        f"Simulated {len(gt)} audit events ({n_susp} suspicious, {n_ben} benign) "
+        f"-> {args.db} and {args.ground_truth}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="change-audit",
@@ -151,6 +180,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--chi", type=float, default=0.7)
     p_mine.add_argument("--verbose", action="store_true")
     p_mine.set_defaults(func=_cmd_mine)
+
+    p_sim = sub.add_parser(
+        "simulate-audit", help="Build the SQLite SECOM audit trail and ground_truth.csv."
+    )
+    p_sim.add_argument("--data-dir", default="data/raw")
+    p_sim.add_argument("--db", default="audit/secom_audit.db")
+    p_sim.add_argument("--ground-truth", default="audit/ground_truth.csv")
+    p_sim.add_argument("--seed", type=int, default=42)
+    p_sim.add_argument("--benign-only", action="store_true")
+    p_sim.set_defaults(func=_cmd_simulate_audit)
     return parser
 
 

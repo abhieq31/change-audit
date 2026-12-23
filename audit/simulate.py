@@ -183,42 +183,273 @@ def _load_measurements(conn: sqlite3.Connection, df: pd.DataFrame, sensors: list
 def simulate_audit_trail(
     data_dir: str | Path = "data/raw",
     db_path: str | Path = "audit/secom_audit.db",
+    ground_truth_path: str | Path | None = None,
     seed: int = 42,
     train_frac: float = 0.6,
+    include_suspicious: bool = True,
 ) -> pd.DataFrame:
-    """Load SECOM into SQLite and simulate deterministic benign corrections."""
+    """Load SECOM into SQLite and simulate benign corrections plus labelled suspicious edits."""
     df = load_secom(data_dir)
     sensors = list(AUDIT_SENSORS)
     rng = np.random.default_rng(seed)
 
     n_train = int(train_frac * len(df))
     train_df = df.iloc[:n_train]
-    test_df = df.iloc[n_train:].copy()
+    test_df = df.iloc[n_train:].reset_index(drop=True).copy()
 
-    # Use training-split delta standard deviation for realistic correction magnitudes.
+    # Train-only statistics for magnitudes and passing ranges.
     train_delta_std = train_df[sensors].diff().std(skipna=True).to_dict()
+    train_pass = train_df[train_df["pass_fail"] == -1]
+    pass_low = train_pass[sensors].quantile(0.05).to_dict()
+    pass_high = train_pass[sensors].quantile(0.95).to_dict()
+    pass_med = train_pass[sensors].median().to_dict()
 
     conn = init_audit_db(db_path, sensors)
+    events: list[dict[str, object]] = []
+    used_pairs: set[tuple[int, str]] = set()
+    used_records: set[int] = set()
+
+    def _log(
+        rec_id: int,
+        col: str,
+        new_val: float,
+        user: str,
+        event_time: pd.Timestamp,
+        recorded_time: pd.Timestamp,
+        reason: str,
+        inj_type: str,
+        is_suspicious: int,
+    ) -> None:
+        eid = apply_audited_update(
+            conn,
+            record_id=rec_id,
+            column=col,
+            new_value=new_val,
+            changed_by=user,
+            event_time=_fmt_ts(event_time),
+            recorded_time=_fmt_ts(recorded_time),
+            reason=reason,
+        )
+        events.append(
+            {
+                "event_id": eid,
+                "record_id": rec_id,
+                "column": col,
+                "injection_type": inj_type,
+                "is_suspicious": is_suspicious,
+            }
+        )
+
+    def _pick_test_row(
+        col: str, require_pass: bool = False
+    ) -> tuple[int, int, pd.Timestamp, float]:
+        candidates = list(range(len(test_df)))
+        rng.shuffle(candidates)
+        for pos in candidates:
+            row = test_df.iloc[pos]
+            rec_id = int(row["record_id"])
+            if rec_id in used_records or (rec_id, col) in used_pairs:
+                continue
+            if require_pass and int(row["pass_fail"]) != -1:
+                continue
+            val = row[col]
+            if pd.isna(val):
+                continue
+            used_records.add(rec_id)
+            used_pairs.add((rec_id, col))
+            return pos, rec_id, pd.Timestamp(row["ts"]), float(val)
+        raise RuntimeError(f"Exhausted test rows for column {col}")
+
+    def _small_shift(col: str, orig: float) -> float:
+        scale = float(train_delta_std[col])
+        delta = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.05, 0.25) * scale)
+        if abs(delta) < 1e-6:
+            delta = 0.01
+        new_val = round(orig + delta, 6)
+        if new_val == orig:
+            new_val = orig + 1e-4
+        return float(new_val)
+
     try:
         _load_measurements(conn, df, sensors)
 
-        test_indices = list(range(len(test_df)))
-        rng.shuffle(test_indices)
-        cursor = 0
-        events: list[dict[str, object]] = []
-
-        def _next_valid(col: str) -> tuple[int, pd.Timestamp, float]:
-            nonlocal cursor
-            while cursor < len(test_indices):
-                pos = test_indices[cursor]
-                cursor += 1
+        if include_suspicious:
+            # (a) 12 overwrites moving a failing unit's out-of-range sensor to the passing median.
+            fail_positions = [int(i) for i in np.flatnonzero(test_df["pass_fail"].to_numpy() == 1)]
+            rng.shuffle(fail_positions)
+            a_count = 0
+            for pos in fail_positions:
+                if a_count >= 12:
+                    break
                 row = test_df.iloc[pos]
-                val = row[col]
-                if pd.notna(val):
-                    return int(row["record_id"]), pd.Timestamp(row["ts"]), float(val)
-            raise RuntimeError(f"Exhausted test rows searching for valid {col}")
+                rec_id = int(row["record_id"])
+                if rec_id in used_records:
+                    continue
+                s_order = list(sensors)
+                rng.shuffle(s_order)
+                for col in s_order:
+                    val = row[col]
+                    if pd.isna(val):
+                        continue
+                    fval = float(val)
+                    lo, hi, med = float(pass_low[col]), float(pass_high[col]), float(pass_med[col])
+                    if fval < lo or fval > hi:
+                        used_records.add(rec_id)
+                        used_pairs.add((rec_id, col))
+                        et = pd.Timestamp(row["ts"]) + timedelta(minutes=int(rng.integers(10, 60)))
+                        rt = et + timedelta(hours=float(rng.uniform(0.5, 4.0)))
+                        _log(
+                            rec_id,
+                            col,
+                            med,
+                            OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                            et,
+                            rt,
+                            "Adjusted reading after secondary review",
+                            "pass_range_overwrite",
+                            1,
+                        )
+                        a_count += 1
+                        break
+            if a_count < 12:
+                raise RuntimeError(f"Only placed {a_count}/12 pass_range_overwrite events")
 
-        # Benign corrections: typo fix (30), re-test replacement (30), minor delay (20).
+            # (f) 12 neighbor-copy edits pasting an adjacent record's value (id-1 or id+1)
+            # over a differing record. Placed before (b)-(e) so the 2*std pairs remain available.
+            neighbor_candidates = list(range(1, len(test_df) - 1))
+            rng.shuffle(neighbor_candidates)
+            f_count = 0
+            for pos in neighbor_candidates:
+                if f_count >= 12:
+                    break
+                row = test_df.iloc[pos]
+                rec_id = int(row["record_id"])
+                if rec_id in used_records:
+                    continue
+                s_order = list(sensors)
+                rng.shuffle(s_order)
+                placed_f = False
+                for col in s_order:
+                    orig = row[col]
+                    if pd.isna(orig):
+                        continue
+                    for adj in (pos - 1, pos + 1):
+                        nbr_row = test_df.iloc[adj]
+                        nbr_id = int(nbr_row["record_id"])
+                        nbr_val = nbr_row[col]
+                        if pd.isna(nbr_val):
+                            continue
+                        if (nbr_id, col) in used_pairs:
+                            continue
+                        diff = abs(float(nbr_val) - float(orig))
+                        if diff >= 2.0 * float(train_delta_std[col]) and diff > 1e-6:
+                            used_records.add(rec_id)
+                            used_pairs.add((rec_id, col))
+                            used_pairs.add((nbr_id, col))
+                            et = pd.Timestamp(row["ts"]) + timedelta(
+                                minutes=int(rng.integers(10, 60))
+                            )
+                            rt = et + timedelta(hours=float(rng.uniform(0.5, 4.0)))
+                            _log(
+                                rec_id,
+                                col,
+                                float(nbr_val),
+                                OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                                et,
+                                rt,
+                                "Transcription update during shift check",
+                                "neighbor_copy",
+                                1,
+                            )
+                            f_count += 1
+                            placed_f = True
+                            break
+                    if placed_f:
+                        break
+            if f_count < 12:
+                raise RuntimeError(f"Only placed {f_count}/12 neighbor_copy events")
+
+            # (b) 12 silent changes with empty/whitespace reason.
+            for idx in range(12):
+                col = sensors[int(rng.integers(0, len(sensors)))]
+                _, rec_id, ts, orig = _pick_test_row(col, require_pass=True)
+                et = ts + timedelta(minutes=int(rng.integers(10, 60)))
+                rt = et + timedelta(hours=float(rng.uniform(0.2, 3.0)))
+                reason = "" if idx % 2 == 0 else "   "
+                _log(
+                    rec_id,
+                    col,
+                    _small_shift(col, orig),
+                    OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                    et,
+                    rt,
+                    reason,
+                    "empty_reason",
+                    1,
+                )
+
+            # (c) 12 late entries recorded 36h..168h after event_time.
+            for _ in range(12):
+                col = sensors[int(rng.integers(0, len(sensors)))]
+                _, rec_id, ts, orig = _pick_test_row(col, require_pass=True)
+                et = ts + timedelta(minutes=int(rng.integers(10, 60)))
+                rt = et + timedelta(hours=float(rng.uniform(36.0, 168.0)))
+                _log(
+                    rec_id,
+                    col,
+                    _small_shift(col, orig),
+                    OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                    et,
+                    rt,
+                    "Deferred entry from paper worksheet",
+                    "late_entry",
+                    1,
+                )
+
+            # (d) 12 back-dated event_time entries (2h..48h earlier than measurement.ts).
+            for _ in range(12):
+                col = sensors[int(rng.integers(0, len(sensors)))]
+                _, rec_id, ts, orig = _pick_test_row(col, require_pass=True)
+                et = ts - timedelta(hours=float(rng.uniform(2.0, 48.0)))
+                rt = ts + timedelta(hours=float(rng.uniform(0.5, 4.0)))
+                _log(
+                    rec_id,
+                    col,
+                    _small_shift(col, orig),
+                    OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                    et,
+                    rt,
+                    "Updated timestamped reading per bench note",
+                    "backdated_event",
+                    1,
+                )
+
+            # (e) 10 series x 4 repeated small edits by the same user within 3 hours.
+            for _ in range(10):
+                col = sensors[int(rng.integers(0, len(sensors)))]
+                _, rec_id, ts, orig = _pick_test_row(col, require_pass=True)
+                user = OPERATORS[int(rng.integers(0, len(OPERATORS)))]
+                curr = orig
+                base_et = ts + timedelta(minutes=15)
+                scale = float(train_delta_std[col])
+                step = max(0.05 * scale, 1e-4) * float(rng.choice([-1.0, 1.0]))
+                for k in range(4):
+                    curr = round(curr + step, 6)
+                    et = base_et + timedelta(minutes=30 * k)
+                    rt = et + timedelta(minutes=15)
+                    _log(
+                        rec_id,
+                        col,
+                        curr,
+                        user,
+                        et,
+                        rt,
+                        "Incremental calibration adjustment",
+                        "repeated_small_edits",
+                        1,
+                    )
+
+        # Benign corrections (negatives): typo fix (30), re-test (30), minor delay (20).
         benign_plan = [
             ("benign_typo_fix", 30, "Typo correction verified against tool log", (0.2, 2.0)),
             ("benign_retest", 30, "Re-test measurement replaced original reading", (0.5, 4.0)),
@@ -227,53 +458,56 @@ def simulate_audit_trail(
         for inj_type, count, reason, delay_range in benign_plan:
             for _ in range(count):
                 col = sensors[int(rng.integers(0, len(sensors)))]
-                rec_id, ts, old_val = _next_valid(col)
-                scale = float(train_delta_std[col])
-                delta = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.05, 0.25) * scale)
-                if abs(delta) < 1e-6:
-                    delta = 0.01
-                new_val = round(old_val + delta, 6)
-                if new_val == old_val:
-                    new_val = old_val + 1e-4
-                event_time = ts + timedelta(minutes=int(rng.integers(5, 90)))
-                delay_hours = float(rng.uniform(*delay_range))
-                recorded_time = event_time + timedelta(hours=delay_hours)
-                user = OPERATORS[int(rng.integers(0, len(OPERATORS)))]
-                eid = apply_audited_update(
-                    conn,
-                    record_id=rec_id,
-                    column=col,
-                    new_value=new_val,
-                    changed_by=user,
-                    event_time=_fmt_ts(event_time),
-                    recorded_time=_fmt_ts(recorded_time),
-                    reason=reason,
-                )
-                events.append(
-                    {
-                        "event_id": eid,
-                        "record_id": rec_id,
-                        "column": col,
-                        "injection_type": inj_type,
-                        "is_suspicious": 0,
-                    }
+                pos, rec_id, ts, orig = _pick_test_row(col, require_pass=True)
+                new_val = _small_shift(col, orig)
+                # Ensure benign edits do not accidentally match a neighbor value.
+                for adj in (pos - 1, pos + 1):
+                    if 0 <= adj < len(test_df):
+                        av = test_df.iloc[adj][col]
+                        if pd.notna(av) and abs(new_val - float(av)) <= 1e-8:
+                            new_val += 0.013
+                et = ts + timedelta(minutes=int(rng.integers(5, 90)))
+                rt = et + timedelta(hours=float(rng.uniform(*delay_range)))
+                _log(
+                    rec_id,
+                    col,
+                    new_val,
+                    OPERATORS[int(rng.integers(0, len(OPERATORS)))],
+                    et,
+                    rt,
+                    reason,
+                    inj_type,
+                    0,
                 )
 
         conn.commit()
     finally:
         conn.close()
 
-    return pd.DataFrame(events)
+    gt_df = pd.DataFrame(events).sort_values("event_id").reset_index(drop=True)
+    if ground_truth_path is not None:
+        out = Path(ground_truth_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        gt_df.to_csv(out, index=False)
+    return gt_df
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Simulate a SECOM SQLite audit trail.")
     parser.add_argument("--data-dir", default="data/raw")
     parser.add_argument("--db", default="audit/secom_audit.db")
+    parser.add_argument("--ground-truth", default="audit/ground_truth.csv")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--benign-only", action="store_true")
     args = parser.parse_args()
-    gt = simulate_audit_trail(data_dir=args.data_dir, db_path=args.db, seed=args.seed)
-    print(f"Wrote {len(gt)} simulated audit events to {args.db}.")
+    gt = simulate_audit_trail(
+        data_dir=args.data_dir,
+        db_path=args.db,
+        ground_truth_path=args.ground_truth,
+        seed=args.seed,
+        include_suspicious=not args.benign_only,
+    )
+    print(f"Wrote {len(gt)} simulated audit events to {args.db} and {args.ground_truth}.")
 
 
 if __name__ == "__main__":
