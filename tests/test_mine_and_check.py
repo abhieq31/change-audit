@@ -159,3 +159,70 @@ def test_conditional_cr_tightens_and_catches_violation() -> None:
     res_cond = check_transitions(test_deltas, merged, threshold=0.5)
     assert res_cond[0].n_violated >= 1
     assert any(v.check_fired == "conditional_cr" and v.rhs_attr == "s1" for v in res_cond[0].violations)  # noqa: E501
+
+
+def test_multi_antecedent_cr_discovers_and_checks_joint_rule() -> None:
+    from change_audit.multi_antecedent import mine_multi_antecedent_rules
+
+    rng = np.random.default_rng(19)
+    n = 160
+    # Rows 0..49:   s0~+1, s1~-1 (s2 noisy across [-3, 7])  -> s0's first tau=48 run is noisy
+    # Rows 50..99:  s0~-1, s1~+1 (s2 noisy across [-3, 7])  -> s1's first tau=48 run is noisy
+    # Rows 100..159: s0~+1, s1~+1 (s2 tight in [2.0, 2.2])  -> joint intersection hits 60/160=0.375
+    # With theta=0.3 (tau=48), neither single antecedent yields the tight s2 rule,
+    # whereas (s0~+1, s1~+1) skips rows 0..99 and finds the tight clean segment 100..159!
+    d0 = np.concatenate(
+        [
+            1.0 + rng.uniform(-0.02, 0.02, 50),
+            -1.0 + rng.uniform(-0.02, 0.02, 50),
+            1.0 + rng.uniform(-0.02, 0.02, 60),
+        ]
+    )
+    d1 = np.concatenate(
+        [
+            -1.0 + rng.uniform(-0.02, 0.02, 50),
+            1.0 + rng.uniform(-0.02, 0.02, 50),
+            1.0 + rng.uniform(-0.02, 0.02, 60),
+        ]
+    )
+    d2 = np.concatenate(
+        [
+            rng.uniform(-3.0, 7.0, 50),
+            rng.uniform(-3.0, 7.0, 50),
+            2.1 + rng.uniform(-0.05, 0.05, 60),
+        ]
+    )
+    train_deltas = pd.DataFrame(
+        {
+            "prev_record_id": np.arange(1, n + 1),
+            "curr_record_id": np.arange(2, n + 2),
+            "prev_ts": pd.date_range("2026-01-01", periods=n, freq="1h"),
+            "curr_ts": pd.date_range("2026-01-01 01:00:00", periods=n, freq="1h"),
+            "gap_hours": np.ones(n),
+            "delta_s0": d0,
+            "delta_s1": d1,
+            "delta_s2": d2,
+        }
+    )
+    base = mine_change_rules(train_deltas, ["s0", "s1", "s2"], theta=0.3, chi=0.7)
+    multi = mine_multi_antecedent_rules(
+        train_deltas, ["s0", "s1", "s2"], base, theta=0.3, chi=0.7, tightness_margin=0.02
+    )
+    joint = [r for r in multi.added_rules if r.lhs_attrs == ("s0", "s1") and r.rhs_attr == "s2"]
+    assert len(joint) >= 1
+
+    test_deltas = pd.DataFrame(
+        {
+            "prev_record_id": [300],
+            "curr_record_id": [301],
+            "prev_ts": [pd.Timestamp("2026-02-01 00:00:00")],
+            "curr_ts": [pd.Timestamp("2026-02-01 01:00:00")],
+            "gap_hours": [1.0],
+            "delta_s0": [1.0],
+            "delta_s1": [1.0],
+            "delta_s2": [-2.7],
+        }
+    )
+    res = check_transitions(test_deltas, joint, threshold=0.5)
+    assert res[0].flagged
+    assert any(v.check_fired == "multi_antecedent_cr" for v in res[0].violations)

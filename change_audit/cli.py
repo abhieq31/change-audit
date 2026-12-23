@@ -14,6 +14,7 @@ from change_audit.context import ContextBetaModel
 from change_audit.deltas import compute_deltas
 from change_audit.load import load_secom, select_active_sensors, summarize_secom
 from change_audit.mine import mine_change_rules, reproduce_paper_patients
+from change_audit.multi_antecedent import mine_multi_antecedent_rules
 from change_audit.report import (
     format_violations_json,
     format_violations_markdown,
@@ -128,6 +129,22 @@ def _cmd_mine(args: argparse.Namespace) -> int:
             f"runtime={cres.runtime_seconds:.2f}s)"
         )
         shown_rules = cres.kept_rules or mres.rules
+    if args.multi_antecedent:
+        ma_res = mine_multi_antecedent_rules(
+            dres.deltas,
+            sensors,
+            mres,
+            theta=args.theta,
+            chi=args.chi,
+        )
+        console.print(
+            f"Multi-antecedent CRs: added {len(ma_res.added_rules)} "
+            f"(pairs={ma_res.pairs_evaluated}, median tightness={ma_res.median_tightness:.3f}, "
+            f"median gain={ma_res.median_tightness_gain:.3f}, "
+            f"runtime={ma_res.runtime_seconds:.2f}s)"
+        )
+        if not args.conditional and ma_res.added_rules:
+            shown_rules = ma_res.added_rules
 
     table = Table(title="Sample Mined Rules (SECOM train)", show_header=True, header_style="bold")
     table.add_column("ID")
@@ -198,6 +215,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
             include_pass_fail=args.include_pass_fail,
         )
         rules = merge_conditional_rules(rules, cres.kept_rules)
+    if args.multi_antecedent:
+        ma_res = mine_multi_antecedent_rules(
+            train_deltas,
+            sensors,
+            mining,
+            theta=args.theta,
+            chi=args.chi,
+        )
+        rules = [*rules, *ma_res.added_rules]
 
     train_ctx = None
     test_ctx = None
@@ -264,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--chi", type=float, default=0.7)
     p_mine.add_argument("--conditional", action="store_true")
     p_mine.add_argument("--include-pass-fail", action="store_true")
+    p_mine.add_argument("--multi-antecedent", action="store_true")
     p_mine.add_argument("--verbose", action="store_true")
     p_mine.set_defaults(func=_cmd_mine)
 
@@ -287,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--chi", type=float, default=0.7)
     p_check.add_argument("--conditional", action="store_true")
     p_check.add_argument("--include-pass-fail", action="store_true")
+    p_check.add_argument("--multi-antecedent", action="store_true")
     p_check.add_argument("--use-beta", action="store_true")
     p_check.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_check.add_argument("--max-rows", type=int, default=15)
