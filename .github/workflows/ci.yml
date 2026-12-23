@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Cache SECOM raw data
+        uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: secom-raw-v1
+
+      - name: Download SECOM
+        run: python data/download_secom.py
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Simulate audit trail
+        run: change-audit simulate-audit --db /tmp/secom_audit.db --ground-truth /tmp/ground_truth.csv
+
+      - name: Run small evaluation
+        run: >
+          change-audit eval --max-cols 12 --db /tmp/secom_audit.db
+          --ground-truth /tmp/ground_truth.csv --out eval/ci_RESULTS.md
+
+      - name: Upload eval/ci_RESULTS.md
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-eval-results
+          path: eval/ci_RESULTS.md

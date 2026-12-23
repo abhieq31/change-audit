@@ -13,6 +13,7 @@ from change_audit.check import apply_threshold, calibrate_threshold, check_trans
 from change_audit.conditional import merge_conditional_rules, mine_conditional_rules
 from change_audit.context import ContextBetaModel
 from change_audit.deltas import compute_deltas
+from change_audit.llm_note import attach_llm_notes
 from change_audit.load import load_secom, select_active_sensors, summarize_secom
 from change_audit.mine import mine_change_rules, reproduce_paper_patients
 from change_audit.multi_antecedent import mine_multi_antecedent_rules
@@ -248,6 +249,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
         use_beta=args.use_beta,
     )
     apply_threshold(test_res, threshold)
+    if args.llm_note:
+        flagged_vs = [
+            max(r.violations, key=lambda v: (v.context_weight, abs(v.observed_rhs_delta)))
+            for r in sorted(
+                (r for r in test_res if r.flagged and r.violations),
+                key=lambda r: (-r.score, r.transition_idx),
+            )
+        ]
+        attach_llm_notes(flagged_vs, enabled=True, max_notes=args.max_rows)
 
     if args.format == "json":
         print(format_violations_json(test_res, max_rows=args.max_rows))
@@ -284,6 +294,8 @@ def _cmd_check_audit(args: argparse.Namespace) -> int:
         min_repeat_count=args.min_repeat_count,
     )
     findings = res["findings"]
+    if args.llm_note:
+        attach_llm_notes(findings, enabled=True, max_notes=args.max_rows)
 
     if args.format == "json":
         print(format_audit_findings_json(findings, max_rows=args.max_rows))
@@ -376,6 +388,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--include-pass-fail", action="store_true")
     p_check.add_argument("--multi-antecedent", action="store_true")
     p_check.add_argument("--use-beta", action="store_true")
+    p_check.add_argument(
+        "--llm-note", action="store_true", help="Optional 1-line LLM note (off by default)"
+    )
     p_check.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_check.add_argument("--max-rows", type=int, default=15)
     p_check.set_defaults(func=_cmd_check)
@@ -390,6 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ca.add_argument("--chi", type=float, default=0.7)
     p_ca.add_argument("--max-delay-hours", type=float, default=24.0)
     p_ca.add_argument("--min-repeat-count", type=int, default=3)
+    p_ca.add_argument(
+        "--llm-note", action="store_true", help="Optional 1-line LLM note (off by default)"
+    )
     p_ca.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_ca.add_argument("--max-rows", type=int, default=25)
     p_ca.set_defaults(func=_cmd_check_audit)

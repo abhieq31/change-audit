@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from change_audit.check import TransitionCheckResult
@@ -66,15 +67,15 @@ def print_violations_table(
         events = ",".join(str(e) for e in r["event_ids"]) if r["event_ids"] else "-"
         vals = [
             f"{r['prev_record_id']}->{r['record_id']}",
-            str(r["check_fired"]),
-            str(r["rule"]),
+            escape(str(r["check_fired"])),
+            escape(str(r["rule"])),
             f"{r['observed_rhs_delta']:.4g}",
-            expected,
+            escape(expected),
             f"{r['transition_score']:.3f} ({r['n_violated']}/{r['n_applicable']})",
-            events,
+            escape(events),
         ]
         if include_note:
-            vals.append(str(r.get("llm_note") or ""))
+            vals.append(escape(str(r.get("llm_note") or "")))
         table.add_row(*vals)
 
     Console().print(table)
@@ -128,15 +129,15 @@ def print_audit_findings_table(
     for f in findings[:max_rows]:
         eids = ",".join(str(e) for e in f.event_ids)
         row = [
-            eids,
-            f"{f.record_id} / {f.column}",
-            str(f.changed_by),
-            str(f.check_fired),
-            str(f.observed),
-            str(f.expected),
+            escape(eids),
+            escape(f"{f.record_id} / {f.column}"),
+            escape(str(f.changed_by)),
+            escape(str(f.check_fired)),
+            escape(str(f.observed)),
+            escape(str(f.expected)),
         ]
         if include_note:
-            row.append(str(f.llm_note or ""))
+            row.append(escape(str(f.llm_note or "")))
         table.add_row(*row)
 
     Console().print(table)
