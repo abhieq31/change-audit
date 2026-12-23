@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from rich.console import Console
 from rich.table import Table
 
+from change_audit.audit_checks import fit_pass_ranges, run_audit_checks
 from change_audit.check import apply_threshold, calibrate_threshold, check_transitions
 from change_audit.conditional import merge_conditional_rules, mine_conditional_rules
 from change_audit.context import ContextBetaModel
@@ -16,8 +17,11 @@ from change_audit.load import load_secom, select_active_sensors, summarize_secom
 from change_audit.mine import mine_change_rules, reproduce_paper_patients
 from change_audit.multi_antecedent import mine_multi_antecedent_rules
 from change_audit.report import (
+    format_audit_findings_json,
+    format_audit_findings_markdown,
     format_violations_json,
     format_violations_markdown,
+    print_audit_findings_table,
     print_violations_table,
 )
 
@@ -260,6 +264,45 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_audit(args: argparse.Namespace) -> int:
+    _ensure_repo_root()
+    from audit.simulate import AUDIT_SENSORS
+    from eval.split import time_split
+
+    df = load_secom(args.data_dir)
+    train_df, _ = time_split(df, train_frac=args.train_frac)
+    sensors = list(AUDIT_SENSORS)
+    train_deltas = compute_deltas(train_df, sensors).deltas
+    mining = mine_change_rules(train_deltas, sensors, theta=args.theta, chi=args.chi)
+    pass_ranges = fit_pass_ranges(train_df, sensors)
+
+    res = run_audit_checks(
+        args.db,
+        mining.rules,
+        pass_ranges,
+        max_delay_hours=args.max_delay_hours,
+        min_repeat_count=args.min_repeat_count,
+    )
+    findings = res["findings"]
+
+    if args.format == "json":
+        print(format_audit_findings_json(findings, max_rows=args.max_rows))
+    elif args.format == "markdown":
+        print(format_audit_findings_markdown(findings, max_rows=args.max_rows))
+    else:
+        es = res["event_summary"]
+        n_audit = sum(1 for v in es.values() if v["flagged_audit"])
+        n_cr = sum(1 for v in es.values() if v["flagged_cr"])
+        n_comb = sum(1 for v in es.values() if v["flagged_combined"])
+        Console().print(
+            f"Checked {res['total_events']} audit events ({len(mining.rules)} CRs, "
+            f"theta={args.theta}): {n_comb} events flagged "
+            f"(audit={n_audit}, cr={n_cr}, findings={len(findings)})."
+        )
+        print_audit_findings_table(findings, max_rows=args.max_rows)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="change-audit",
@@ -319,6 +362,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_check.add_argument("--max-rows", type=int, default=15)
     p_check.set_defaults(func=_cmd_check)
+
+    p_ca = sub.add_parser(
+        "check-audit", help="Run audit-trail checks and CR old->new checks on SQLite audit_log."
+    )
+    p_ca.add_argument("--db", default="audit/secom_audit.db")
+    p_ca.add_argument("--data-dir", default="data/raw")
+    p_ca.add_argument("--train-frac", type=float, default=0.6)
+    p_ca.add_argument("--theta", type=float, default=0.4)
+    p_ca.add_argument("--chi", type=float, default=0.7)
+    p_ca.add_argument("--max-delay-hours", type=float, default=24.0)
+    p_ca.add_argument("--min-repeat-count", type=int, default=3)
+    p_ca.add_argument("--format", choices=["table", "markdown", "json"], default="table")
+    p_ca.add_argument("--max-rows", type=int, default=25)
+    p_ca.set_defaults(func=_cmd_check_audit)
     return parser
 
 
