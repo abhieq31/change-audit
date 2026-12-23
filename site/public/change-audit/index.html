@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>change-audit — Change Rules Audit-Trail Reviewer</title>
+  <meta name="description" content="Interactive audit-trail reviewer turning Change Rules (Sharma & Chiang, DAWAK 2026) into evidence-backed checks on UCI SECOM." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230f766e'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='monospace' font-size='16' font-weight='700' fill='white'%3ECA%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-row">
+        <div class="brand">
+          <h1>change-audit</h1>
+          <span class="tagline">Evidence-first audit-trail reviewer built on Change Rules</span>
+        </div>
+        <div class="header-links">
+          <a href="https://arxiv.org/abs/2606.07860" target="_blank" rel="noopener">Paper (arXiv:2606.07860)</a>
+          <a href="https://github.com/abhieq31/change-audit" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://abhieq31.com" target="_blank" rel="noopener">abhieq31.com</a>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="overview" role="tab">Overview &amp; Results</button>
+        <button class="tab-btn" data-tab="audit" role="tab">Audit-Trail Reviewer</button>
+        <button class="tab-btn" data-tab="process" role="tab">Process Violations</button>
+        <button class="tab-btn" data-tab="sandbox" role="tab">Live Sandbox</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="loading" class="card">Loading SECOM evaluation &amp; audit-log snapshot&hellip;</div>
+
+    <!-- TAB 1: OVERVIEW & RESULTS -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="banner" id="honest-banner"></div>
+
+      <div class="grid kpi-grid" id="kpi-strip"></div>
+
+      <div class="grid two-col">
+        <div class="card">
+          <h2>Full <code>theta</code> Sweep (No Cherry-Picking)</h2>
+          <p class="card-sub">Tightness = RHS interval width / full training delta range. High support collapses rules to width 1.000.</p>
+          <div class="chart-box" id="theta-chart"></div>
+          <div class="chart-legend">
+            <span><span class="legend-dot" style="background:#0f766e"></span>Median Tightness</span>
+            <span><span class="legend-dot" style="background:#b91c1c"></span>PR-AUC</span>
+            <span><span class="legend-dot" style="background:#b45309"></span>F1 Score</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>6-Method Process Benchmark (<code>theta = 0.4</code>)</h2>
+          <p class="card-sub">Chronological 60/40 split on SECOM, thresholds pre-registered at training 95th percentile.</p>
+          <div class="chart-box" id="method-chart"></div>
+          <div class="chart-legend">
+            <span><span class="legend-dot" style="background:#0f766e"></span>PR-AUC</span>
+            <span><span class="legend-dot" style="background:#0f172a"></span>F1 Score</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Process Anomaly Comparison Table</h2>
+        <p class="card-sub">Evaluated on 626 test transitions (131 injected positives: spike, stuck_sensor, scale_slip, slow_drift).</p>
+        <div class="table-wrap" id="methods-table"></div>
+      </div>
+
+      <div class="card">
+        <h2>All <code>theta</code> Values Tried</h2>
+        <div class="table-wrap" id="theta-table"></div>
+      </div>
+
+      <div class="grid two-col">
+        <div class="card">
+          <h2>Extensions Verdict</h2>
+          <div id="extensions-summary"></div>
+        </div>
+        <div class="card">
+          <h2>Paper Reproduction (<code>patients.csv</code>)</h2>
+          <p class="card-sub">Vendored unmodified CR-Miner (commit <code>e505271</code>), <code>theta=0.6, chi=0.7</code>.</p>
+          <div class="table-wrap" id="patients-table"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Honest Limitations</h2>
+        <ul style="margin:6px 0 0 18px; padding:0; color:var(--ink-muted);">
+          <li><strong>Semiconductor data, not pharma:</strong> UCI SECOM (1,567 rows, 590 sensors) is public wafer-test data, not a regulated GxP batch database.</li>
+          <li><strong>Synthetic audit trail:</strong> SQLite <code>audit_log</code> entries, operators, reasons, and delays are simulated on top of real SECOM measurements (<code>seed=42</code>).</li>
+          <li><strong>Injected anomalies &ne; real fraud:</strong> real tampering is subtler than synthetic spikes, scale slips, empty reasons, or exact neighbor copies.</li>
+          <li><strong>Small scale:</strong> 20&ndash;25 selected active sensors and only 44 training pairs with <code>gap_hours &gt; 6</code>.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- TAB 2: AUDIT-TRAIL REVIEWER -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="card">
+        <h2>Interactive SQLite Audit-Trail Reviewer</h2>
+        <p class="card-sub">All 180 events captured by SQLite <code>AFTER UPDATE</code> triggers on SECOM measurements. Adjust thresholds to recompute checks, confusion matrix, and evidence live in the browser.</p>
+
+        <div class="controls">
+          <div class="control-group">
+            <label for="audit-delay">Max entry delay: <span id="audit-delay-val" class="mono">24</span>h</label>
+            <input type="range" id="audit-delay" min="1" max="96" step="1" value="24" />
+          </div>
+          <div class="control-group">
+            <label for="audit-repeat">Min repeat edits: <span id="audit-repeat-val" class="mono">3</span></label>
+            <input type="range" id="audit-repeat" min="2" max="6" step="1" value="3" />
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="audit-include-cr" checked />
+            Include CR (<code>old&rarr;new</code>) check
+          </label>
+          <div class="control-group">
+            <label for="audit-check-filter">Filter by check</label>
+            <select id="audit-check-filter">
+              <option value="all">All checks</option>
+              <option value="flagged">Flagged only</option>
+              <option value="moved_toward_pass_range">moved_toward_pass_range</option>
+              <option value="empty_reason">empty_reason</option>
+              <option value="late_entry">late_entry</option>
+              <option value="backdated_event">backdated_event</option>
+              <option value="repeated_edits">repeated_edits</option>
+              <option value="neighbor_copy">neighbor_copy</option>
+              <option value="audit_cr_violation">audit_cr_violation</option>
+              <option value="missed">Missed suspicious (FN)</option>
+              <option value="fp">Benign false alarms (FP)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="audit-user-filter">Operator</label>
+            <select id="audit-user-filter">
+              <option value="all">All operators</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="metrics-strip" id="audit-metrics"></div>
+
+        <div class="table-wrap">
+          <table id="audit-table">
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th>Rec / Col</th>
+                <th>User</th>
+                <th>Checks Fired</th>
+                <th>Old &rarr; New</th>
+                <th>Delay</th>
+                <th>Ground Truth</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="muted" style="margin-top:8px;">Click any row to inspect its full evidence record.</p>
+      </div>
+    </section>
+
+    <!-- TAB 3: PROCESS VIOLATIONS -->
+    <section id="tab-process" class="tab-panel">
+      <div class="card">
+        <h2>Interactive Process Transition Explorer</h2>
+        <p class="card-sub">All 626 chronological test transitions scored by each method. Move the threshold slider to see why pre-registered <code>train_q95 = 0.1600</code> masks single-sensor spikes at <code>theta = 0.4</code>, and how <code>MAD Z-score</code> separates spikes cleanly.</p>
+
+        <div class="controls">
+          <div class="control-group">
+            <label for="proc-method">Method</label>
+            <select id="proc-method">
+              <option value="cr">CR (unconditional, &theta;=0.4)</option>
+              <option value="cr05">CR (unconditional, &theta;=0.5)</option>
+              <option value="cond">Conditional CR (&theta;=0.4)</option>
+              <option value="beta">CR + beta (&theta;=0.4)</option>
+              <option value="mad">MAD Z-score (Baseline)</option>
+              <option value="iso">IsolationForest (Baseline)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="proc-thr">Threshold: <span id="proc-thr-val" class="mono">0.160</span></label>
+            <input type="range" id="proc-thr" min="0" max="1" step="0.001" value="0.16" />
+          </div>
+          <div class="control-group">
+            <label for="proc-label-filter">Ground truth label</label>
+            <select id="proc-label-filter">
+              <option value="all">All transitions</option>
+              <option value="flagged">Flagged only</option>
+              <option value="spike">spike</option>
+              <option value="stuck_sensor">stuck_sensor</option>
+              <option value="scale_slip">scale_slip</option>
+              <option value="slow_drift">slow_drift</option>
+              <option value="normal">normal</option>
+            </select>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="proc-reset-q95" type="button">Reset to train q95</button>
+        </div>
+
+        <div class="metrics-strip" id="proc-metrics"></div>
+
+        <div class="table-wrap">
+          <table id="proc-table">
+            <thead>
+              <tr>
+                <th>Prev &rarr; Curr</th>
+                <th>Timestamp</th>
+                <th class="num">Gap (h)</th>
+                <th>Label</th>
+                <th class="num">Score</th>
+                <th>Status</th>
+                <th>Top Rule / Sensor Evidence</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="muted" id="proc-count-note" style="margin-top:8px;"></p>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIVE SANDBOX -->
+    <section id="tab-sandbox" class="tab-panel">
+      <div class="card">
+        <h2>Try a Single Audit Edit (Live Check Engine)</h2>
+        <p class="card-sub">Runs all 6 deterministic audit checks plus the sensor&rsquo;s tightest real mined SECOM CR rule (<code>other deltas = 0</code>) right in your browser.</p>
+
+        <div class="preset-row">
+          <span class="muted" style="align-self:center; margin-right:4px;">Presets:</span>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="benign">Benign typo fix</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="pass">Failing unit overwrite</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="empty">Empty reason</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="late">Late entry (72h)</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="backdated">Back-dated event</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-preset="copy">Neighbor copy</button>
+        </div>
+
+        <div class="sandbox-grid">
+          <div class="control-group">
+            <label for="sb-sensor">Sensor (SECOM)</label>
+            <select id="sb-sensor"></select>
+          </div>
+          <div class="control-group">
+            <label for="sb-old">Old value</label>
+            <input type="number" step="any" id="sb-old" value="5.0" />
+          </div>
+          <div class="control-group">
+            <label for="sb-new">New value</label>
+            <input type="number" step="any" id="sb-new" value="5.15" />
+          </div>
+          <div class="control-group">
+            <label for="sb-pf">Unit pass/fail</label>
+            <select id="sb-pf">
+              <option value="-1">Pass (-1)</option>
+              <option value="1">Fail (1)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="sb-delay">Recorded delay (hours)</label>
+            <input type="number" step="any" id="sb-delay" value="1.0" />
+          </div>
+          <div class="control-group">
+            <label for="sb-before">Back-dated before meas.ts (h)</label>
+            <input type="number" step="any" id="sb-before" value="0" />
+          </div>
+          <div class="control-group">
+            <label for="sb-repeat">Edits by same user on rec+col</label>
+            <input type="number" min="1" step="1" id="sb-repeat" value="1" />
+          </div>
+          <div class="control-group">
+            <label for="sb-nbr">Adjacent record value (optional)</label>
+            <input type="text" id="sb-nbr" value="" placeholder="leave blank if none" />
+          </div>
+          <div class="control-group">
+            <label for="sb-reason">Reason</label>
+            <input type="text" id="sb-reason" value="Typo correction verified against tool log" />
+          </div>
+        </div>
+
+        <p class="muted" id="sb-sensor-context" style="margin-bottom:10px;"></p>
+        <div id="sb-results" class="finding-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>Paste CSV: Live Deltas, Change Rule &amp; MAD Checker</h2>
+        <p class="card-sub">Runs timestamp-sorted consecutive deltas (skip-pair missing policy, no interpolation), learns a Change Rule on the first 80% of rows, and checks the remaining rows live in JS.</p>
+
+        <div class="preset-row">
+          <button class="btn btn-secondary btn-sm" type="button" id="csv-load-fixture">Load hand_made_10rows.csv</button>
+          <button class="btn btn-sm" type="button" id="csv-run">Run Live Check</button>
+        </div>
+        <textarea id="csv-input" rows="11" spellcheck="false"></textarea>
+
+        <div class="controls" style="margin-top:12px;">
+          <div class="control-group">
+            <label for="csv-train-frac">Train fraction: <span id="csv-train-frac-val" class="mono">0.78</span></label>
+            <input type="range" id="csv-train-frac" min="0.5" max="0.9" step="0.02" value="0.78" />
+          </div>
+          <div class="control-group">
+            <label for="csv-mad-z">MAD z-score cutoff: <span id="csv-mad-z-val" class="mono">3.5</span></label>
+            <input type="range" id="csv-mad-z" min="2.0" max="8.0" step="0.5" value="3.5" />
+          </div>
+        </div>
+
+        <div id="csv-output"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Built on <a href="https://arxiv.org/abs/2606.07860" target="_blank" rel="noopener">Data Profiling for Change Rules</a> (Sharma &amp; Chiang, DAWAK 2026).</span>
+    <span>MIT code &middot; vendored CR-Miner excluded (<code>vendor/ATTRIBUTION.md</code>) &middot; runs 100% client-side.</span>
+  </footer>
+
+  <!-- EVIDENCE DRAWER -->
+  <div class="drawer-backdrop" id="drawer-backdrop">
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-head">
+        <h3 id="drawer-title" style="margin:0;">Evidence Record</h3>
+        <button class="btn btn-secondary btn-sm" id="drawer-close" type="button">Close</button>
+      </div>
+      <div id="drawer-body"></div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

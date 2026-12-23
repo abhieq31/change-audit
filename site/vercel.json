@@ -1,0 +1,23 @@
+{
+  "cleanUrls": true,
+  "trailingSlash": true,
+  "outputDirectory": "public",
+  "redirects": [
+    {
+      "source": "/",
+      "destination": "/change-audit/",
+      "permanent": false
+    }
+  ],
+  "headers": [
+    {
+      "source": "/change-audit/data.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=300"
+        }
+      ]
+    }
+  ]
+}
