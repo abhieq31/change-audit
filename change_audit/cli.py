@@ -8,9 +8,16 @@ from collections.abc import Sequence
 from rich.console import Console
 from rich.table import Table
 
+from change_audit.check import apply_threshold, calibrate_threshold, check_transitions
+from change_audit.context import ContextBetaModel
 from change_audit.deltas import compute_deltas
 from change_audit.load import load_secom, select_active_sensors, summarize_secom
 from change_audit.mine import mine_change_rules, reproduce_paper_patients
+from change_audit.report import (
+    format_violations_json,
+    format_violations_markdown,
+    print_violations_table,
+)
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -150,6 +157,54 @@ def _cmd_simulate_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check(args: argparse.Namespace) -> int:
+    _ensure_repo_root()
+    from eval.split import time_split
+
+    df = load_secom(args.data_dir)
+    train_df, test_df = time_split(df, train_frac=args.train_frac)
+    sensors = select_active_sensors(train_df, max_cols=args.max_cols)
+    train_deltas = compute_deltas(train_df, sensors).deltas
+    test_deltas = compute_deltas(test_df, sensors).deltas
+
+    mining = mine_change_rules(train_deltas, sensors, theta=args.theta, chi=args.chi)
+    rules = mining.rules
+
+    train_ctx = None
+    test_ctx = None
+    if args.use_beta:
+        beta_model = ContextBetaModel(sensors).fit(train_deltas)
+        train_ctx = beta_model.score(train_deltas)
+        test_ctx = beta_model.score(test_deltas, history_deltas=train_deltas)
+
+    train_res = check_transitions(
+        train_deltas, rules, context_scores=train_ctx, use_beta=args.use_beta
+    )
+    threshold = calibrate_threshold(train_res, quantile=0.95)
+    test_res = check_transitions(
+        test_deltas,
+        rules,
+        threshold=threshold,
+        context_scores=test_ctx,
+        use_beta=args.use_beta,
+    )
+    apply_threshold(test_res, threshold)
+
+    if args.format == "json":
+        print(format_violations_json(test_res, max_rows=args.max_rows))
+    elif args.format == "markdown":
+        print(format_violations_markdown(test_res, max_rows=args.max_rows))
+    else:
+        n_flagged = sum(1 for r in test_res if r.flagged)
+        Console().print(
+            f"Checked {len(test_res)} test transitions against {len(rules)} rules "
+            f"(theta={args.theta}, chi={args.chi}, train q95 threshold={threshold:.4f}): "
+            f"{n_flagged} flagged."
+        )
+        print_violations_table(test_res, max_rows=args.max_rows)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="change-audit",
@@ -190,6 +245,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--seed", type=int, default=42)
     p_sim.add_argument("--benign-only", action="store_true")
     p_sim.set_defaults(func=_cmd_simulate_audit)
+
+    p_check = sub.add_parser(
+        "check", help="Check SECOM test-split transitions against train-mined CRs."
+    )
+    p_check.add_argument("--data-dir", default="data/raw")
+    p_check.add_argument("--train-frac", type=float, default=0.6)
+    p_check.add_argument("--max-cols", type=int, default=25)
+    p_check.add_argument("--theta", type=float, default=0.4)
+    p_check.add_argument("--chi", type=float, default=0.7)
+    p_check.add_argument("--use-beta", action="store_true")
+    p_check.add_argument("--format", choices=["table", "markdown", "json"], default="table")
+    p_check.add_argument("--max-rows", type=int, default=15)
+    p_check.set_defaults(func=_cmd_check)
     return parser
 
 
