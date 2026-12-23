@@ -1,0 +1,13 @@
+data/raw/
+data/*.zip
+data/*.data
+audit/*.db
+*.db
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+eval/ci_RESULTS.md
