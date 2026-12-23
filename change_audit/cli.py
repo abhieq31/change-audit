@@ -303,6 +303,23 @@ def _cmd_check_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    _ensure_repo_root()
+    from eval.run_eval import run_evaluation
+
+    out = run_evaluation(
+        data_dir=args.data_dir,
+        max_cols=args.max_cols,
+        chi=args.chi,
+        out_path=args.out,
+        db_path=args.db,
+        ground_truth_path=args.ground_truth,
+        seed=args.seed,
+    )
+    Console().print(f"Wrote evaluation report to {out}.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="change-audit",
@@ -376,6 +393,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ca.add_argument("--format", choices=["table", "markdown", "json"], default="table")
     p_ca.add_argument("--max-rows", type=int, default=25)
     p_ca.set_defaults(func=_cmd_check_audit)
+
+    p_eval = sub.add_parser("eval", help="Run full benchmark and write RESULTS.md.")
+    p_eval.add_argument("--data-dir", default="data/raw")
+    p_eval.add_argument("--max-cols", type=int, default=25)
+    p_eval.add_argument("--chi", type=float, default=0.7)
+    p_eval.add_argument("--out", default="eval/RESULTS.md")
+    p_eval.add_argument("--db", default="audit/secom_audit.db")
+    p_eval.add_argument("--ground-truth", default="audit/ground_truth.csv")
+    p_eval.add_argument("--seed", type=int, default=42)
+    p_eval.set_defaults(func=_cmd_eval)
     return parser
 
 
