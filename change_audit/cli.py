@@ -8,7 +8,9 @@ from collections.abc import Sequence
 from rich.console import Console
 from rich.table import Table
 
-from change_audit.load import load_secom, summarize_secom
+from change_audit.deltas import compute_deltas
+from change_audit.load import load_secom, select_active_sensors, summarize_secom
+from change_audit.mine import mine_change_rules, reproduce_paper_patients
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -47,6 +49,78 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_reproduce_paper(args: argparse.Namespace) -> int:
+    res = reproduce_paper_patients(
+        patients_csv=args.patients_csv,
+        theta=args.theta,
+        chi=args.chi,
+        max_rows=args.max_rows,
+    )
+    console = Console()
+    console.print(
+        f"CR-Miner on patients.csv ({res['rows_used']} rows, theta={res['theta']}, "
+        f"chi={res['chi']}): {res['rule_count']} rules, "
+        f"median tightness={res['median_tightness']:.3f}, "
+        f"runtime={res['runtime_seconds']:.2f}s"
+    )
+    table = Table(title="Sample Rules (patients.csv)", show_header=True, header_style="bold")
+    table.add_column("ID")
+    table.add_column("Rule")
+    table.add_column("Conf", justify="right")
+    table.add_column("Supp", justify="right")
+    table.add_column("Tight", justify="right")
+    for r in res["rules"][:12]:
+        table.add_row(
+            r.rule_id,
+            r.format_rule(),
+            f"{r.confidence:.2f}",
+            f"{r.support:.2f}",
+            f"{r.tightness:.3f}",
+        )
+    console.print(table)
+    return 0
+
+
+def _cmd_mine(args: argparse.Namespace) -> int:
+    df = load_secom(args.data_dir)
+    n_train = int(args.train_frac * len(df))
+    train_df = df.iloc[:n_train]
+    sensors = select_active_sensors(train_df, max_cols=args.max_cols)
+    dres = compute_deltas(train_df, sensors)
+    mres = mine_change_rules(
+        dres.deltas,
+        sensors,
+        theta=args.theta,
+        chi=args.chi,
+        verbose=args.verbose,
+    )
+    console = Console()
+    console.print(
+        f"SECOM train split ({len(train_df)} rows, {len(sensors)} sensors, "
+        f"{dres.any_missing_pairs} pairs with any skipped delta, theta={args.theta}, "
+        f"chi={args.chi}): {len(mres.rules)} rules, "
+        f"median tightness={mres.median_tightness:.3f}, "
+        f"wide (>0.9)={mres.pct_wide_rules:.1f}%, "
+        f"runtime={mres.runtime_seconds:.2f}s"
+    )
+    table = Table(title="Sample Mined Rules (SECOM train)", show_header=True, header_style="bold")
+    table.add_column("ID")
+    table.add_column("Rule")
+    table.add_column("Conf", justify="right")
+    table.add_column("Supp", justify="right")
+    table.add_column("Tight", justify="right")
+    for r in sorted(mres.rules, key=lambda x: x.tightness)[:15]:
+        table.add_row(
+            r.rule_id,
+            r.format_rule(),
+            f"{r.confidence:.2f}",
+            f"{r.support:.2f}",
+            f"{r.tightness:.3f}",
+        )
+    console.print(table)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="change-audit",
@@ -57,6 +131,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect = sub.add_parser("inspect", help="Load SECOM and print a data-quality summary.")
     p_inspect.add_argument("--data-dir", default="data/raw", help="Path to SECOM directory")
     p_inspect.set_defaults(func=_cmd_inspect)
+
+    p_repro = sub.add_parser(
+        "reproduce-paper", help="Run vendored CR-Miner on the authors' patients.csv."
+    )
+    p_repro.add_argument(
+        "--patients-csv", default="vendor/Change_Rules/datasets/patients.csv"
+    )
+    p_repro.add_argument("--theta", type=float, default=0.6)
+    p_repro.add_argument("--chi", type=float, default=0.7)
+    p_repro.add_argument("--max-rows", type=int, default=2000)
+    p_repro.set_defaults(func=_cmd_reproduce_paper)
+
+    p_mine = sub.add_parser("mine", help="Mine Change Rules on the SECOM training split.")
+    p_mine.add_argument("--data-dir", default="data/raw")
+    p_mine.add_argument("--train-frac", type=float, default=0.6)
+    p_mine.add_argument("--max-cols", type=int, default=25)
+    p_mine.add_argument("--theta", type=float, default=0.4)
+    p_mine.add_argument("--chi", type=float, default=0.7)
+    p_mine.add_argument("--verbose", action="store_true")
+    p_mine.set_defaults(func=_cmd_mine)
     return parser
 
 
